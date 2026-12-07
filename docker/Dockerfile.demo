@@ -1,0 +1,54 @@
+# Robust SLAM Systems: Are We There Yet? (Bujanca et al., IROS 2021) -- CPU-only replication image.
+#
+# Layered on the SLAMBench2 CPU image of the ICRA 2018 replication (same commit 8a9deea; Ubuntu 18.04,
+# framework + kfusion-cpp/openmp, ORB-SLAM2, LSD-SLAM-cpp, InfiniTAM-cpp, see branch osrr-replication of
+# OpenSourceRoboticsRepos/pamela-project__slambench2). Adds the CPU systems of the IROS 2021 study:
+# ORB-SLAM3 and OpenVINS. GPU systems (ElasticFusion, FullFusion, ReFusion) are not built.
+#
+# Base image: the published ICRA 2018 image (pulled automatically); to use a locally built one instead pass
+#   --build-arg BASE=osrr/pamela-project__slambench2:demo
+# Build (from the repository root):
+#   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/pamela-project__slambench:iros2021 .
+# Run the robustness demo (downloads Bonn RGB-D Dynamic balloon + crowd, ~760 MB, and reuses/downloads
+# TUM fr1/xyz into the mounted cache, converts them to .slam, runs ORB-SLAM2/ORB-SLAM3 (RGB-D) N times
+# each, computes ATE-RMSE, ATE/length, CRT and failures; optional OpenVINS on UZH-FPV):
+#   docker run --rm --cpus=3 --name osrr_slambench_iros21 -v /path/to/cache:/data osrr/pamela-project__slambench:iros2021
+# Env: DEMO_DATASETS (tum_fr1_xyz bonn_balloon bonn_crowd uzh_if3), DEMO_ALGOS (orbslam2 orbslam3 open_vins
+#   kfusion-openmp infinitam), DEMO_RUNS (3), DEMO_THREADS (3), DEMO_OUT (/data/out).
+ARG BASE=ghcr.io/opensourceroboticsrepos/pamela-project__slambench2:demo
+FROM ${BASE}
+ARG JOBS=3
+ENV MAKEFLAGS=-j${JOBS}
+WORKDIR /slambench2
+# fetch the IROS'21 algorithm forks referenced in benchmarks.json (ORB-SLAM3: mihaibujanca/ORB_SLAM3 master,
+# OpenVINS: mihaibujanca/open_vins rpng-master)
+RUN make orbslam3 open_vins SBQUIET=1 \
+    && cd benchmarks/orbslam3/src/original/Vocabulary && tar xzf ORBvoc.txt.tar.gz && ls -la
+# OpenVINS needs cv::parallel_for_(Range, lambda) (OpenCV >= 3.3) and includes xfeatures2d (absent from
+# Ubuntu 18.04 OpenCV 3.2 contrib) -> two small patches of the cloned fork
+COPY docker/iros2021/patches /opt/iros2021/patches
+RUN python3 /opt/iros2021/patches/openvins_opencv32.py benchmarks/open_vins/src/original/ov_core/src/track/Grider_FAST.h \
+    && sh /opt/iros2021/patches/openvins_xfeatures.sh benchmarks/open_vins/src/original
+# ORB-SLAM3 vendors its own Thirdparty/g2o and Thirdparty/DBoW2 with the same CMake target names as
+# ORB-SLAM2's ("add_library cannot create target g2o because another target with the same name already
+# exists") -> build ORB-SLAM3 + OpenVINS with the repo's own Makefile in a second build tree (build_iros21),
+# keeping the ICRA 2018 build/ (loader + kfusion/ORB-SLAM2/LSD-SLAM/InfiniTAM) untouched (moved outside
+# /slambench2 meanwhile: the Makefile's unquoted `cmake -U *` would pick up its CMakeCache.txt).
+# -Wl,-Bsymbolic: the loader (linked with PCL, i.e. system Eigen 3.3) exports Eigen template instances
+# (-rdynamic); without it OpenVINS (compiled against SLAMBench's Eigen 3.2.10) binds its GEMM calls to
+# libpcl's Eigen 3.3 code and spins forever in EKFPropagation at the first IMU propagation (seen with gdb).
+RUN mv build /tmp/build_icra2018 \
+    && LDFLAGS="-rdynamic -Wl,-Bsymbolic" make slambench APPS=orbslam3,open_vins SBQUIET=1 \
+    && mv build build_iros21 && mv /tmp/build_icra2018 build \
+    && ls build_iros21/lib/*-library.so
+# Bonn RGB-D Dynamic converter bug: framework/tools/dataset-tools/BONN.cpp sets every frame's sensor to
+# `*file.Sensors.end()` (dereferences the end iterator) -> dataset-generator segfaults on the first depth
+# frame. Use the sensor just added (the last one), as TUM.cpp does, and rebuild the generator (image copy only).
+RUN sed -i 's/\*file\.Sensors\.end()/\&file.Sensors.at(file.Sensors.size()-1)/' framework/tools/dataset-tools/BONN.cpp \
+    && grep -c 'file.Sensors.at(file.Sensors.size()-1)' framework/tools/dataset-tools/BONN.cpp \
+    && make -C build dataset-generator
+# RPATHs still point to /slambench2/build/lib (renamed tree) -> resolve ORB-SLAM3/OpenVINS helper libs here
+ENV LD_LIBRARY_PATH=/slambench2/build_iros21/lib
+COPY docker/iros2021 /opt/iros2021
+RUN chmod +x /opt/iros2021/*.sh
+CMD ["/opt/iros2021/run_demo.sh"]
