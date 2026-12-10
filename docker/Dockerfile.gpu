@@ -1,0 +1,56 @@
+# Robust SLAM Systems: Are We There Yet? (IROS 2021) -- GPU variant (CUDA 11.8, RTX 3090 / sm_86).
+#
+# Layered on the CPU image of docker/Dockerfile.demo (ORB-SLAM2/3, OpenVINS stay available). Adds the GPU
+# systems of the study that are still obtainable:
+#   - ElasticFusion (benchmarks.json "efusion", bbodin fork) with the four fixes of the ICRA 2018
+#     slambench2 GPU replication (__shfl_down_sync, headless EGL context, -Bsymbolic, depth in mm),
+#   - ReFusion (mihaibujanca/refusion fork) linked with -Bsymbolic,
+#   - kfusion-cuda and InfiniTAM-cuda (cheap: same build tree reconfigured with CUDA).
+# FullFusion is NOT built: its fork (github.com/mihaibujanca/fullfusion-jetson) no longer exists (404).
+#
+# Build (from the repository root, after the CPU image):
+#   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/pamela-project__slambench:iros2021 .
+#   docker build --progress=plain -f docker/Dockerfile.gpu  -t osrr/pamela-project__slambench:iros2021-gpu .
+# Run (TUM fr1/xyz + Bonn balloon/crowd cached in /path/to/cache by the CPU demo, or downloaded):
+#   docker run --rm --cpus=3 --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all --name osrr_slambench_iros21_gpu \
+#       -v /path/to/cache:/data osrr/pamela-project__slambench:iros2021-gpu
+# Defaults: DEMO_ALGOS="efusion refusion kfusion-cuda infinitam-cuda", DEMO_OUT=/data/out_gpu, DEMO_RUNS=3.
+ARG BASE=osrr/pamela-project__slambench:iros2021
+
+# CUDA 11.8 toolkit without the unused math libraries and without compat/ (the forward-compat libcuda
+# must not shadow the host driver's).
+FROM nvidia/cuda:11.8.0-devel-ubuntu22.04 AS cuda
+RUN cd /usr/local/cuda-11.8 && rm -rf compat compute-sanitizer doc gds nsight* \
+    && cd targets/x86_64-linux/lib && rm -rf libcublas* libcufft* libcusparse* libcusolver* libnpp* \
+       libcurand* libnvjpeg* libnvblas* libcupti* libnvperf* stubs/libcublas* stubs/libcufft* \
+       stubs/libcusparse* stubs/libcusolver* stubs/libnpp* stubs/libcurand* stubs/libnvjpeg*
+
+FROM ${BASE}
+COPY --from=cuda /usr/local/cuda-11.8 /usr/local/cuda-11.8
+RUN ln -sfn /usr/local/cuda-11.8 /usr/local/cuda \
+    && echo /usr/local/cuda/lib64 > /etc/ld.so.conf.d/cuda.conf && ldconfig
+ENV PATH=/usr/local/cuda/bin:${PATH} \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
+WORKDIR /slambench2
+
+COPY docker/iros2021/gpu /opt/iros2021/gpu
+RUN make efusion refusion SBQUIET=1 \
+    && sh /opt/iros2021/gpu/efusion_cuda11.sh benchmarks/efusion/src/original \
+    && python3 /opt/iros2021/gpu/efusion_egl.py benchmarks/efusion/src/original \
+    && python3 /opt/iros2021/gpu/efusion_depth_scale.py benchmarks/efusion/src/original/efusion_library.cpp \
+    && sh /opt/iros2021/gpu/refusion_bsymbolic.sh benchmarks/refusion/src/original
+
+# Reconfigure the ICRA 2018 build/ tree with CUDA (no GPU visible during docker build -> explicit
+# compute capability; SASS sm_86 + compute_86 PTX).
+RUN cd build && cmake -DAPPS=kfusion,orbslam2,lsdslam,infinitam,efusion,refusion \
+        -DCUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda -DCUDA_COMPUTE_CAPABILITY=86 \
+        "-DCUDA_NVCC_FLAGS=-gencode;arch=compute_86,code=sm_86;-gencode;arch=compute_86,code=compute_86" . \
+    && make ${MAKEFLAGS} \
+    && ls lib | grep -E "cuda|refusion"
+
+COPY docker/iros2021 /opt/iros2021
+RUN chmod +x /opt/iros2021/*.sh
+ENV DEMO_ALGOS="efusion refusion kfusion-cuda infinitam-cuda" \
+    DEMO_OUT=/data/out_gpu
+CMD ["/opt/iros2021/run_demo.sh"]
